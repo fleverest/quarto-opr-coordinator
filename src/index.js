@@ -1,9 +1,15 @@
 // Stateless GitHub sign-in broker for the Quarto peer-review extension.
 //
-//   GET  /callback  GitHub redirects here; validated bounce back to the site
-//   POST /token     { code, code_verifier, repo, repo_id, ticket } -> token
+//   GET  /login      Validates state/origin and redirects to GitHub using this Worker's GITHUB_CLIENT_ID
+//   GET  /callback   GitHub redirects here; validated bounce back to the site
+//   POST /token      { code, code_verifier, repo, repo_id, ticket } -> token (+ optional anon_pass)
+//   POST /anon/pass  Bearer <access_token> + { repo, repoId } -> { anon_pass, expires }
 //
-// Env: GITHUB_CLIENT_ID (var), GITHUB_CLIENT_SECRET (secret)
+// Env:
+//   GITHUB_CLIENT_ID (var), GITHUB_CLIENT_SECRET (secret)
+//   Optional anonymous pass issuer:
+//     SIGNIN_ANON_KEY (secret), ANON_ISSUER_PRIVATE_KEY (secret, Ed25519 PKCS#8 PEM),
+//     ANON_ISSUER (var, default "quarto-opr-signin"), ANON_ISSUER_KID (var, default "v1")
 
 const GITHUB_TOKEN_URL = "https://github.com/login/oauth/access_token";
 const API = "https://api.github.com";
@@ -12,21 +18,26 @@ const UA = "quarto-peer-review-auth";
 const REPO_RE = /^(?!\.{1,2}\/)[A-Za-z0-9_.-]{1,100}\/(?!\.{1,2}$)[A-Za-z0-9_.-]{1,100}$/;
 const CONFIG_PATH = ".github/peer-review.json";
 const MAX_INSTALLATIONS = 20;
+const ANON_PASS_MAX_TTL = 28800;
+const DEFAULT_ANON_ISSUER = "quarto-opr-signin";
+const ANON_AUDIENCE = "quarto-opr-service";
+const ANON_SCOPE = "opr:anonymous";
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization",
   "Access-Control-Max-Age": "86400",
 };
 
-const json = (body, status = 200) =>
+const json = (body, status = 200, extraHeaders = {}) =>
   new Response(JSON.stringify(body), {
     status,
     headers: {
       "Content-Type": "application/json",
       "Cache-Control": "no-store",
       ...CORS,
+      ...extraHeaders,
     },
   });
 
@@ -42,13 +53,77 @@ const isRepoId = (v) => Number.isSafeInteger(v) && v > 0;
 
 // ---- base64url -------------------------------------------------------------
 
-const toB64u = (buf) =>
-  btoa(String.fromCharCode(...new Uint8Array(buf)))
-    .replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const toB64u = (buf) => {
+  const bytes = new Uint8Array(buf);
+  let s = "";
+  for (const b of bytes) s += String.fromCharCode(b);
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+};
 
-const fromB64u = (s) =>
-  Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) =>
+const fromB64u = (s) => {
+  const pad = s.length % 4 === 0 ? "" : "=".repeat(4 - (s.length % 4));
+  return Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + pad), (c) =>
     c.charCodeAt(0));
+};
+
+const toHex = (buf) =>
+  Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, "0")).join("");
+
+const pemToDer = (pem) => {
+  const cleaned = String(pem).replace(/\\n/g, "\n").replace(/-----[^-]+-----|\s/g, "");
+  return Uint8Array.from(atob(cleaned), (c) => c.charCodeAt(0));
+};
+
+// ---- anonymous pass (Ed25519 JWT with non-decryptable subject) -------------
+
+const canIssueAnonPass = (env) =>
+  isStr(env?.SIGNIN_ANON_KEY, 4096) && isStr(env?.ANON_ISSUER_PRIVATE_KEY, 8192);
+
+async function issueAnonPass(env, { repo, repoId, userId, ttlSeconds = ANON_PASS_MAX_TTL }) {
+  const subKey = await crypto.subtle.importKey(
+    "raw",
+    enc.encode(env.SIGNIN_ANON_KEY),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sub = toHex(
+    await crypto.subtle.sign(
+      "HMAC",
+      subKey,
+      enc.encode(JSON.stringify(["quarto-opr:signin:v1", repoId, userId])),
+    ),
+  );
+  const now = Math.floor(Date.now() / 1000);
+  const ttl = Math.max(60, Math.min(ANON_PASS_MAX_TTL, Math.floor(Number(ttlSeconds) || ANON_PASS_MAX_TTL)));
+  const header = toB64u(enc.encode(JSON.stringify({
+    alg: "EdDSA",
+    typ: "JWT",
+    kid: env.ANON_ISSUER_KID || "v1",
+  })));
+  const payload = toB64u(enc.encode(JSON.stringify({
+    iss: env.ANON_ISSUER || DEFAULT_ANON_ISSUER,
+    aud: ANON_AUDIENCE,
+    scope: ANON_SCOPE,
+    sub,
+    repo: repo.toLowerCase(),
+    repoId,
+    iat: now,
+    exp: now + ttl,
+  })));
+  const privKey = await crypto.subtle.importKey(
+    "pkcs8",
+    pemToDer(env.ANON_ISSUER_PRIVATE_KEY),
+    { name: "Ed25519" },
+    false,
+    ["sign"],
+  );
+  const sig = await crypto.subtle.sign("Ed25519", privKey, enc.encode(`${header}.${payload}`));
+  return {
+    anon_pass: `${header}.${payload}.${toB64u(sig)}`,
+    expires: (now + ttl) * 1000,
+  };
+}
 
 // ---- ticket: HMAC binding a code to one repo -------------------------------
 
@@ -89,26 +164,32 @@ const okScheme = (u) =>
   u.protocol === "https:" ||
   (u.protocol === "http:" && ["localhost", "127.0.0.1"].includes(u.hostname));
 
-async function declaredOrigins(repo) {
+async function repoPolicy(repo) {
   try {
     const res = await fetch(
       `https://raw.githubusercontent.com/${repo}/HEAD/${CONFIG_PATH}`,
       { headers: { "User-Agent": UA }, cf: { cacheTtl: 300, cacheEverything: true } },
     );
-    if (!res.ok) return [];
+    if (!res.ok) return { origins: [], anonymous: false };
     const cfg = await res.json();
-    if (!Array.isArray(cfg.origins)) return [];
-    const out = [];
+    if (!cfg || typeof cfg !== "object" || !Array.isArray(cfg.origins)) {
+      return { origins: [], anonymous: false };
+    }
+    const origins = [];
     for (const o of cfg.origins.slice(0, 20)) {
       try {
         const u = new URL(o);
-        if (okScheme(u)) out.push(u.origin);
+        if (okScheme(u)) origins.push(u.origin);
       } catch { /* skip malformed entries */ }
     }
-    return out;
+    return { origins, anonymous: cfg.anonymous !== false };
   } catch {
-    return [];
+    return { origins: [], anonymous: false };
   }
+}
+
+async function declaredOrigins(repo) {
+  return (await repoPolicy(repo)).origins;
 }
 
 // ---- GitHub calls ----------------------------------------------------------
@@ -188,41 +269,81 @@ async function revoke(env, token) {
   } catch { /* best effort */ }
 }
 
-// ---- GET /callback ---------------------------------------------------------
+// ---- GET /login & GET /callback --------------------------------------------
 
-async function handleCallback(url, env) {
+const PKCE_CHALLENGE_RE = /^[A-Za-z0-9_-]{43,128}$/;
+
+async function parseAndValidateState(url) {
   const stateRaw = url.searchParams.get("state");
-  if (!isStr(stateRaw, 4096)) return text("Missing state.", 400);
+  if (!isStr(stateRaw, 4096)) return { error: text("Missing state.", 400) };
 
   let state;
   try {
     state = JSON.parse(new TextDecoder().decode(fromB64u(stateRaw)));
   } catch {
-    return text("Malformed state.", 400);
+    return { error: text("Malformed state.", 400) };
   }
 
   const { repo, repo_id: repoId, return_to: returnTo } = state || {};
   if (!isStr(repo, 201) || !REPO_RE.test(repo) || !isRepoId(repoId) || !isStr(returnTo)) {
-    return text("Invalid state.", 400);
+    return { error: text("Invalid state.", 400) };
   }
 
   let dest;
   try {
     dest = new URL(returnTo);
   } catch {
-    return text("Invalid return URL.", 400);
+    return { error: text("Invalid return URL.", 400) };
   }
   if (!okScheme(dest) || dest.username || dest.password) {
-    return text("Invalid return URL.", 400);
+    return { error: text("Invalid return URL.", 400) };
   }
 
   const origins = await declaredOrigins(repo);
   if (!origins.includes(dest.origin)) {
-    return text(
-      `${dest.origin} is not listed in ${CONFIG_PATH} of ${repo}. Sign-in refused.`,
-      403,
-    );
+    return {
+      error: text(
+        `${dest.origin} is not listed in ${CONFIG_PATH} of ${repo}. Sign-in refused.`,
+        403,
+      ),
+    };
   }
+
+  return { stateRaw, repo, repoId, dest };
+}
+
+async function handleLogin(url, env) {
+  const parsed = await parseAndValidateState(url);
+  if (parsed.error) return parsed.error;
+
+  const challenge = url.searchParams.get("code_challenge");
+  const method = url.searchParams.get("code_challenge_method") || "S256";
+  if (!isStr(challenge, 128) || !PKCE_CHALLENGE_RE.test(challenge) || method !== "S256") {
+    return text("Invalid PKCE code_challenge.", 400);
+  }
+
+  const auth = new URL("https://github.com/login/oauth/authorize");
+  auth.searchParams.set("client_id", env.GITHUB_CLIENT_ID);
+  auth.searchParams.set("redirect_uri", `${url.origin}/callback`);
+  auth.searchParams.set("state", parsed.stateRaw);
+  auth.searchParams.set("code_challenge", challenge);
+  auth.searchParams.set("code_challenge_method", "S256");
+  auth.searchParams.set("allow_signup", "true");
+
+  return new Response(null, {
+    status: 302,
+    headers: {
+      Location: auth.toString(),
+      "Cache-Control": "no-store",
+      "Referrer-Policy": "no-referrer",
+    },
+  });
+}
+
+async function handleCallback(url, env) {
+  const parsed = await parseAndValidateState(url);
+  if (parsed.error) return parsed.error;
+  const { stateRaw, repo, repoId, dest } = parsed;
 
   const code = url.searchParams.get("code");
   const error = url.searchParams.get("error");
@@ -243,6 +364,17 @@ async function handleCallback(url, env) {
       "Referrer-Policy": "no-referrer",
     },
   });
+}
+
+async function fetchGithubUserId(token) {
+  const res = await gh("/user", token);
+  if (res.status === 401 || res.status === 403) return { status: 401 };
+  if (!res.ok) return { status: 502 };
+  const u = await res.json().catch(() => ({}));
+  if (!Number.isSafeInteger(u?.id) || u.id <= 0 || u.type !== "User") {
+    return { status: 401 };
+  }
+  return { status: 200, userId: u.id };
 }
 
 // ---- POST /token -----------------------------------------------------------
@@ -269,7 +401,8 @@ async function handleToken(request, url, env) {
 
   // Defence in depth; the ticket is the real control.
   const origin = request.headers.get("Origin");
-  if (!origin || !(await declaredOrigins(repo)).includes(origin)) {
+  const policy = await repoPolicy(repo);
+  if (!origin || !policy.origins.includes(origin)) {
     return json({ error: "origin_not_declared" }, 403);
   }
 
@@ -312,13 +445,91 @@ async function handleToken(request, url, env) {
   }
 
   // The refresh token is intentionally not returned.
-  return json({
+  const out = {
     access_token: data.access_token,
     token_type: data.token_type || "bearer",
     expires_in: data.expires_in,
     repo,
     repo_id: repoId,
-  });
+  };
+
+  // When anonymous pass signing is configured and allowed by the repo, attach a
+  // short-lived Ed25519-signed `anon_pass` so the browser never sends the GitHub
+  // token to the review `service:` worker.
+  if (canIssueAnonPass(env) && policy.anonymous) {
+    try {
+      const user = await fetchGithubUserId(data.access_token);
+      if (user.status === 200) {
+        const issued = await issueAnonPass(env, {
+          repo,
+          repoId,
+          userId: user.userId,
+          ttlSeconds: data.expires_in,
+        });
+        out.anon_pass = issued.anon_pass;
+        out.anon_pass_expires = issued.expires;
+      }
+    } catch { /* non-fatal; browser can still request POST /anon/pass on demand */ }
+  }
+
+  return json(out, 200, { "Cache-Control": "private, no-store" });
+}
+
+// ---- POST /anon/pass -------------------------------------------------------
+
+async function handleAnonPass(request, env) {
+  if (!canIssueAnonPass(env)) {
+    return json({ error: "anonymous_disabled" }, 503);
+  }
+
+  let input;
+  try {
+    input = await request.json();
+  } catch {
+    return json({ error: "invalid_json" }, 400);
+  }
+
+  const repo = input?.repo;
+  const repoId = input?.repoId ?? input?.repo_id;
+  if (!isStr(repo, 201) || !REPO_RE.test(repo) || !isRepoId(repoId)) {
+    return json({ error: "invalid_request" }, 400);
+  }
+
+  const origin = request.headers.get("Origin");
+  const policy = await repoPolicy(repo);
+  if (!origin || !policy.origins.includes(origin)) {
+    return json({ error: "origin_not_declared" }, 403);
+  }
+  if (!policy.anonymous) {
+    return json({ error: "anonymous_not_allowed" }, 403);
+  }
+
+  const auth = request.headers.get("Authorization") || "";
+  const m = /^Bearer\s+(\S+)$/i.exec(auth.trim());
+  const token = m ? m[1] : "";
+  if (!isStr(token, 512)) {
+    return json({ error: "unauthorized" }, 401);
+  }
+
+  if (!(await tokenScopedTo(token, repo, repoId))) {
+    return json({ error: "scope_check_failed" }, 403);
+  }
+
+  let user;
+  try {
+    user = await fetchGithubUserId(token);
+  } catch {
+    return json({ error: "bad_gateway" }, 502);
+  }
+  if (user.status === 401) return json({ error: "unauthorized" }, 401);
+  if (user.status !== 200) return json({ error: "bad_gateway" }, 502);
+
+  try {
+    const issued = await issueAnonPass(env, { repo, repoId, userId: user.userId });
+    return json(issued, 200, { "Cache-Control": "private, no-store" });
+  } catch {
+    return json({ error: "issuer_error" }, 500);
+  }
 }
 
 // ---- router ----------------------------------------------------------------
@@ -327,6 +538,9 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
+    if (url.pathname === "/login" && request.method === "GET") {
+      return handleLogin(url, env);
+    }
     if (url.pathname === "/callback" && request.method === "GET") {
       return handleCallback(url, env);
     }
@@ -335,6 +549,13 @@ export default {
         return new Response(null, { status: 204, headers: CORS });
       }
       if (request.method === "POST") return handleToken(request, url, env);
+      return json({ error: "method_not_allowed" }, 405);
+    }
+    if (url.pathname === "/anon/pass") {
+      if (request.method === "OPTIONS") {
+        return new Response(null, { status: 204, headers: CORS });
+      }
+      if (request.method === "POST") return handleAnonPass(request, env);
       return json({ error: "method_not_allowed" }, 405);
     }
     return json({ error: "not_found" }, 404);

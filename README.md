@@ -54,10 +54,17 @@ Pushes to `main` run the tests, then deploy with
 
 1. GitHub repo secrets, in a `production` environment:
    `CLOUDFLARE_API_TOKEN` (Workers Scripts: Edit) and `CLOUDFLARE_ACCOUNT_ID`.
-2. The client secret, set once on the Worker (persists across deploys):
+2. The secrets, set once on the Worker (persist across deploys):
 
    ```sh
    npx wrangler secret put GITHUB_CLIENT_SECRET
+
+   # Optional: enable Ed25519 `anon_pass` issuance for anonymous reviews
+   openssl rand -base64 32 | npx wrangler secret put SIGNIN_ANON_KEY
+   openssl genpkey -algorithm ED25519 -out anon-issuer-private.pem
+   openssl pkey -in anon-issuer-private.pem -pubout -out anon-issuer-public.pem
+   npx wrangler secret put ANON_ISSUER_PRIVATE_KEY < anon-issuer-private.pem
+   # Configure anon-issuer-public.pem as ANON_ISSUER_PUBLIC_KEY on the review service worker.
    ```
 
 To deploy by hand: `npm run deploy`.

@@ -6,3 +6,11 @@ workers_dev = true
 [vars]
 # GitHub App client ID (public).
 GITHUB_CLIENT_ID = "Iv23liLNA0bBYs7JayJ2"
+# Anonymous pass JWT issuer metadata (matched by the review service worker):
+ANON_ISSUER = "quarto-opr-signin"
+ANON_ISSUER_KID = "v1"
+
+# Secrets (set with `wrangler secret put`):
+#   GITHUB_CLIENT_SECRET
+#   SIGNIN_ANON_KEY          (32-byte random secret for per-repo HMAC subject)
+#   ANON_ISSUER_PRIVATE_KEY  (Ed25519 PKCS#8 PEM; public key goes on the review service worker)
